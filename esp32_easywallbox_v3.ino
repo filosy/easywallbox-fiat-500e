@@ -53,6 +53,7 @@ const unsigned long AD_POLL_INTERVAL_MS = 10000UL;
 const unsigned long STOP_CONFIRM_TIMEOUT_MS = 30000UL;
 const unsigned long DISPLAY_PAGE1_MS = 30000UL;
 const unsigned long DISPLAY_PAGE2_MS = 10000UL;
+const unsigned long AD_FRESHNESS_TIMEOUT_MS = 2UL * AD_POLL_INTERVAL_MS;
 const uint8_t ZERO_CURRENT_CONFIRM_FRAMES = 2;
 
 enum SystemState {
@@ -88,6 +89,8 @@ bool targetStopRequested = false;
 bool nativeStopPending = false;
 bool nativeStopAck = false;
 uint8_t zeroCurrentFrames = 0;
+int lastWallboxState = -1;
+unsigned long lastValidAdFrameMillis = 0;
 
 unsigned long fallbackDurationSec = 0;
 unsigned long elapsedChargingSec = 0;
@@ -98,6 +101,7 @@ unsigned long lastWifiAttempt = 0;
 unsigned long nativeStopRequestedAt = 0;
 unsigned long lastUserActivityMs = 0;
 unsigned long lastPageSwitchMs = 0;
+unsigned long lastReplyUpdatedMillis = 0;
 
 bool dpmTemporarilyOff = false;
 unsigned long dpmOffStartMillis = 0;
@@ -117,6 +121,11 @@ String lastCommand = "Nessuno";
 String lastReply = "In attesa";
 String lastTxResult = "N/D";
 String sessionMessage = "Seleziona il SoC iniziale";
+
+void setLastReply(const String& message) {
+  lastReply = message;
+  lastReplyUpdatedMillis = millis();
+}
 
 class WallboxClientCallbacks : public NimBLEClientCallbacks {
 public:
@@ -186,7 +195,7 @@ unsigned long getDpmRemainingSec() {
 
 void setDpmEnabled(bool enabled) {
   if (!bleConnected || !bleAuthenticated) {
-    lastReply = "DPM non modificato: BLE non autenticato";
+    setLastReply("DPM non modificato: BLE non autenticato");
     return;
   }
   sendBLECommand(enabled ? "$EEP,WRITE,IDX,178,1" : "$EEP,WRITE,IDX,178,0");
@@ -212,9 +221,35 @@ bool isUnsignedInteger(const String& value) {
   return true;
 }
 
+bool cancelArmedSession() {
+  if (currentState != STATE_WAITING_START || chargeWasObserved || lastWallboxState == 8 ||
+      liveCurrentA >= 0.5f || lastValidAdFrameMillis == 0 ||
+      millis() - lastValidAdFrameMillis > AD_FRESHNESS_TIMEOUT_MS) {
+    setLastReply("Annullamento rifiutato: ricarica possibile o telemetria non aggiornata");
+    sessionMessage = lastReply;
+    screenNeedsUpdate = true;
+    return false;
+  }
+
+  currentState = STATE_SELECT_SOC;
+  targetGrossKwh = 0.0f;
+  sessionStartKwh = -1.0f;
+  deliveredKwh = 0.0f;
+  elapsedChargingSec = 0;
+  chargeWasObserved = false;
+  targetStopRequested = false;
+  nativeStopPending = false;
+  nativeStopAck = false;
+  zeroCurrentFrames = 0;
+  sessionMessage = "Sessione disarmata; seleziona il SoC corretto";
+  setLastReply(sessionMessage);
+  screenNeedsUpdate = true;
+  return true;
+}
+
 void requestStop(bool targetReached) {
   if (!bleConnected || !bleAuthenticated) {
-    lastReply = "STOP non inviato: BLE non autenticato";
+    setLastReply("STOP non inviato: BLE non autenticato");
     sessionMessage = lastReply;
     screenNeedsUpdate = true;
     return;
@@ -231,7 +266,7 @@ void requestStop(bool targetReached) {
     ? "Target raggiunto; verifico corrente a zero"
     : "STOP richiesto; verifico corrente a zero";
   sendBLECommand("$CMD,CHARGE,STOP,0");
-  lastReply = sessionMessage;
+  setLastReply(sessionMessage);
   screenNeedsUpdate = true;
 }
 
@@ -239,7 +274,7 @@ void processWallboxLine(String resp) {
   resp.trim();
   if (resp.length() == 0) return;
   Serial.println("[EWB RX] " + resp);
-  lastReply = resp;
+  setLastReply(resp);
 
   if (resp.indexOf("$CMD,CHARGE,STOP,OK") >= 0) {
     nativeStopAck = true;
@@ -263,6 +298,8 @@ void processWallboxLine(String resp) {
   if (!isUnsignedInteger(stateField) || !isUnsignedInteger(currentField)) return;
 
   int stateVal = stateField.toInt();
+  lastWallboxState = stateVal;
+  lastValidAdFrameMillis = millis();
   liveCurrentA = currentField.toFloat() / 10.0f;
 
   // Session energy from AD field 22. This is always shown, even without a configured SoC.
@@ -303,7 +340,7 @@ void processWallboxLine(String resp) {
         sessionMessage = stateVal == 3
           ? "AUTO SCOLLEGATA prima del target"
           : "RICARICA INTERROTTA prima del target";
-        lastReply = sessionMessage + "; energia caricata " + String(wallboxSessionKwh, 1) + " kWh";
+        setLastReply(sessionMessage + "; energia caricata " + String(wallboxSessionKwh, 1) + " kWh");
       }
     } else if (liveCurrentA >= 0.5f) {
       zeroCurrentFrames = 0;
@@ -318,7 +355,7 @@ void processWallboxLine(String resp) {
           sessionMessage = targetStopRequested
             ? "TARGET RAGGIUNTO: auto a 0 A confermata"
             : "RICARICA FERMATA: auto a 0 A confermata";
-          lastReply = sessionMessage + "; energia caricata " + String(wallboxSessionKwh, 1) + " kWh";
+          setLastReply(sessionMessage + "; energia caricata " + String(wallboxSessionKwh, 1) + " kWh");
         }
       } else zeroCurrentFrames = 0;
     }
@@ -416,25 +453,25 @@ void startSession(int soc) {
   currentState = STATE_WAITING_START;
   lastTickMillis = millis();
   sessionMessage = "SoC " + String(startSoC) + "% ricevuto; sessione armata";
-  lastReply = sessionMessage;
+  setLastReply(sessionMessage);
   screenNeedsUpdate = true;
 }
 
 void handleRoot() {
   static const char page[] PROGMEM = R"HTML(
 <!doctype html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>EasyWallbox</title>
-<style>:root{color-scheme:dark}body{font-family:system-ui,Arial;background:#111827;color:#e5e7eb;margin:0;padding:16px;max-width:760px;margin:auto}.card{background:#1f2937;border:1px solid #374151;border-radius:12px;padding:16px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px}.stat{background:#111827;border-radius:9px;padding:12px}.label{font-size:13px;color:#9ca3af}.value{font-size:20px;font-weight:700;margin-top:5px}button{border:0;border-radius:8px;padding:12px 14px;color:#fff;font-size:15px;background:#2563eb;margin:4px}.stop{background:#dc2626}.secondary{background:#4b5563}.warn{background:#b45309}input[type=range]{width:100%}.status{padding:12px;border-radius:8px;background:#374151;font-weight:700;margin:10px 0}.ok{background:#166534}.alert{background:#991b1b}</style>
+<style>:root{color-scheme:dark}body{font-family:system-ui,Arial;background:#111827;color:#e5e7eb;margin:0;padding:16px;max-width:760px;margin:auto}.card{background:#1f2937;border:1px solid #374151;border-radius:12px;padding:16px;margin:12px 0}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px}.stat{background:#111827;border-radius:9px;padding:12px}.label{font-size:13px;color:#9ca3af}.value{font-size:20px;font-weight:700;margin-top:5px}button{border:0;border-radius:8px;padding:12px 14px;color:#fff;font-size:15px;background:#2563eb;margin:4px}.stop{background:#dc2626}.secondary{background:#4b5563}.warn{background:#b45309}.cancel{background:#7c3aed}input[type=range]{width:100%}.status{padding:12px;border-radius:8px;background:#374151;font-weight:700;margin:10px 0}.ok{background:#166534}.alert{background:#991b1b}</style>
 </head><body><h2>EasyWallbox · monitor locale</h2>
-<div class="card"><div>SoC iniziale: <b id="socLabel">45%</b> · target: 80%</div><input id="soc" type="range" min="5" max="79" value="45"><div id="socStatus" class="status">Seleziona il SoC iniziale</div><button id="start">Imposta SoC</button><button id="stop" class="stop">Richiedi STOP</button><button id="dpmOn" class="secondary">DPM ON</button><button id="dpmOff" class="warn">DPM OFF 15 min</button></div>
+<div class="card"><div>SoC iniziale: <b id="socLabel">45%</b> · target: 80%</div><input id="soc" type="range" min="5" max="79" value="45"><div id="socStatus" class="status">Seleziona il SoC iniziale</div><button id="start">Imposta SoC</button><button id="cancel" class="cancel" style="display:none">Annulla sessione armata</button><button id="stop" class="stop">Richiedi STOP</button><button id="dpmOn" class="secondary">DPM ON</button><button id="dpmOff" class="warn">DPM OFF 15 min</button></div>
 <div class="card grid"><div class="stat"><div class="label">Stato</div><div class="value" id="state">--</div></div><div class="stat"><div class="label">BLE</div><div class="value" id="ble">--</div></div><div class="stat"><div class="label">Wi-Fi / IP</div><div class="value" id="wifi">--</div></div><div class="stat"><div class="label">DPM</div><div class="value" id="dpm">--</div></div></div>
 <div class="card"><h3>Ricarica</h3><div id="sessionMessage" class="status">--</div><div class="grid"><div class="stat"><div class="label">Corrente auto</div><div class="value" id="amps">-- A</div></div><div class="stat"><div class="label">Potenza auto</div><div class="value" id="car">-- kW</div></div><div class="stat"><div class="label">Energia caricata</div><div class="value" id="sessionEnergy">-- kWh</div></div><div class="stat"><div class="label">Energia erogata dal SoC</div><div class="value" id="delivered">-- kWh</div></div><div class="stat"><div class="label">Target energia</div><div class="value" id="target">-- kWh</div></div><div class="stat"><div class="label">Rimanente SoC</div><div class="value" id="remaining">-- kWh</div></div><div class="stat"><div class="label">Casa stimata</div><div class="value" id="home">-- kW</div></div><div class="stat"><div class="label">Totale DPM</div><div class="value" id="total">-- kW</div></div></div></div>
-<div class="card"><div class="label">Ultimo comando / esito</div><div id="command">--</div><div class="label">Ultima risposta</div><div id="reply">--</div></div>
+<div class="card"><div class="label">Ultimo comando / esito</div><div id="command">--</div><div class="label">Ultima risposta (aggiornata)</div><div id="reply">--</div></div>
 <script>
 const slider=document.getElementById('soc'),socStatus=document.getElementById('socStatus');let socDirty=false;
 slider.oninput=()=>{socDirty=true;document.getElementById('socLabel').textContent=slider.value+'%';socStatus.className='status';socStatus.textContent='SoC selezionato: '+slider.value+'%. Premi Imposta SoC.'};
-async function control(action){const body=new URLSearchParams({action,soc:slider.value});try{const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body,cache:'no-store'});const d=await r.json();if(!r.ok||!d.ok){alert(d.error||'Comando non accettato');return}if(action==='start'){socDirty=false;socStatus.className='status ok';socStatus.textContent='✓ SoC '+d.soc+'% ricevuto'}await refresh()}catch(e){alert('Errore rete: '+e)}}
-start.onclick=()=>control('start');stop.onclick=()=>control('stop');dpmOn.onclick=()=>control('dpmOn');dpmOff.onclick=()=>control('dpmOff');
-async function refresh(){try{const d=await (await fetch('/api/status',{cache:'no-store'})).json();state.textContent=d.state;ble.textContent=d.ble;wifi.textContent=d.wifi;dpm.textContent=d.dpm;amps.textContent=d.currentA+' A';car.textContent=d.carKw+' kW';sessionEnergy.textContent=d.sessionEnergy+' kWh';delivered.textContent=d.delivered+' kWh';target.textContent=d.target+' kWh';remaining.textContent=d.remaining+' kWh';home.textContent=d.homeValid?d.homeKw+' kW':'N/D';total.textContent=d.homeValid?d.totalKw+' kW':'N/D';sessionMessage.textContent=d.sessionMessage;sessionMessage.className='status'+(d.stateCode==='interrupted'?' alert':d.stateCode==='completed'?' ok':'');command.textContent=d.command+' — '+d.tx;reply.textContent=d.reply;if(!socDirty){slider.value=d.soc;socLabel.textContent=d.soc+'%'}}catch(e){}}
+async function control(action){const body=new URLSearchParams({action,soc:slider.value});try{const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body,cache:'no-store'});const d=await r.json();if(!r.ok||!d.ok){alert(d.error||'Comando non accettato');return}if(action==='start'){socDirty=false;socStatus.className='status ok';socStatus.textContent='✓ SoC '+d.soc+'% ricevuto'}if(action==='cancel'){socDirty=false;socStatus.className='status ok';socStatus.textContent='Sessione disarmata: seleziona il SoC corretto'}await refresh()}catch(e){alert('Errore rete: '+e)}}
+start.onclick=()=>control('start');cancel.onclick=()=>control('cancel');stop.onclick=()=>control('stop');dpmOn.onclick=()=>control('dpmOn');dpmOff.onclick=()=>control('dpmOff');
+async function refresh(){try{const d=await (await fetch('/api/status',{cache:'no-store'})).json();state.textContent=d.state;ble.textContent=d.ble;wifi.textContent=d.wifi;dpm.textContent=d.dpm;amps.textContent=d.currentA+' A';car.textContent=d.carKw+' kW';sessionEnergy.textContent=d.sessionEnergy+' kWh';delivered.textContent=d.delivered+' kWh';target.textContent=d.target+' kWh';remaining.textContent=d.remaining+' kWh';home.textContent=d.homeValid?d.homeKw+' kW':'N/D';total.textContent=d.homeValid?d.totalKw+' kW':'N/D';sessionMessage.textContent=d.sessionMessage;sessionMessage.className='status'+(d.stateCode==='interrupted'?' alert':d.stateCode==='completed'?' ok':'');command.textContent=d.command+' — '+d.tx;reply.textContent=d.reply+' — '+d.replyAgeSec+' s fa';cancel.style.display=d.stateCode==='waiting'?'inline-block':'none';if(!socDirty){slider.value=d.soc;socLabel.textContent=d.soc+'%'}}catch(e){}}
 setInterval(refresh,3000);refresh();
 </script></body></html>
 )HTML";
@@ -451,6 +488,7 @@ void handleStatus() {
   else if (currentState == STATE_STOPPING) code = "stopping";
   else if (currentState == STATE_COMPLETED) code = "completed";
 
+  unsigned long replyAgeSec = (millis() - lastReplyUpdatedMillis) / 1000UL;
   String json = "{";
   json += "\"state\":\"" + String(stateName()) + "\",";
   json += "\"stateCode\":\"" + code + "\",";
@@ -467,6 +505,7 @@ void handleStatus() {
   json += "\"delivered\":" + String(deliveredKwh, 1) + ",";
   json += "\"target\":" + String(targetGrossKwh, 1) + ",";
   json += "\"remaining\":" + String(remaining, 1) + ",";
+  json += "\"replyAgeSec\":" + String(replyAgeSec) + ",";
   json += "\"sessionMessage\":\"" + jsonEscape(sessionMessage) + "\",";
   json += "\"command\":\"" + jsonEscape(lastCommand) + "\",";
   json += "\"tx\":\"" + jsonEscape(lastTxResult) + "\",";
@@ -483,6 +522,14 @@ void handleControl() {
     if (soc < 5 || soc > 79) { server.send(400, "application/json", "{\"ok\":false,\"error\":\"SoC fuori intervallo\"}"); return; }
     startSession(soc);
     server.send(200, "application/json", (String("{\"ok\":true,\"soc\":") + String(startSoC) + "}"));
+    return;
+  }
+  if (action == "cancel") {
+    if (!cancelArmedSession()) {
+      server.send(409, "application/json", "{\"ok\":false,\"error\":\"Annullamento impossibile: sessione non in attesa, ricarica possibile o telemetria non aggiornata\"}");
+      return;
+    }
+    server.send(200, "application/json", "{\"ok\":true}");
     return;
   }
   if (!bleConnected || !bleAuthenticated) { server.send(503, "application/json", "{\"ok\":false,\"error\":\"Wallbox BLE non autenticata\"}"); return; }
@@ -558,6 +605,7 @@ void setup() {
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_KEYBOARD_ONLY);
 
   lastUserActivityMs = millis(); lastPageSwitchMs = lastUserActivityMs;
+  lastReplyUpdatedMillis = millis();
   WiFi.mode(WIFI_STA); WiFi.begin(WIFI_SSID, WIFI_PASS); lastWifiAttempt = millis();
   unsigned long wifiStart = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000UL) delay(250);
@@ -575,7 +623,7 @@ void loop() {
 
   if (nativeStopPending && now - nativeStopRequestedAt > STOP_CONFIRM_TIMEOUT_MS) {
     nativeStopPending = false; currentState = STATE_INTERRUPTED;
-    sessionMessage = "STOP non confermato; controlla wallbox"; lastReply = sessionMessage; screenNeedsUpdate = true;
+    sessionMessage = "STOP non confermato; controlla wallbox"; setLastReply(sessionMessage); screenNeedsUpdate = true;
   }
 
   if (WiFi.status() != WL_CONNECTED && now - lastWifiAttempt >= 10000UL) {
@@ -612,6 +660,7 @@ void loop() {
     btnIsDown = false;
     if (!longPressHandled && now - btnDownTime >= 80UL) {
       if (currentState == STATE_SELECT_SOC) startSession(startSoC);
+      else if (currentState == STATE_WAITING_START) cancelArmedSession();
       else if (currentState == STATE_COMPLETED || currentState == STATE_INTERRUPTED) {
         currentState = STATE_SELECT_SOC; chargeWasObserved = false; targetGrossKwh = 0.0f; deliveredKwh = 0.0f; screenNeedsUpdate = true;
       } else if (currentState != STATE_STOPPING) requestStop(false);
