@@ -270,8 +270,15 @@ void processWallboxLine(String resp) {
     hasPowerData = false;
   }
 
+  if (currentState == STATE_STOPPING) {
+    if (liveCurrentA < 0.5f) {
+      if (zeroCurrentFrames < ZERO_CURRENT_CONFIRM_FRAMES) zeroCurrentFrames++;
+      finishStopIfConfirmed();
+    } else {
+      zeroCurrentFrames = 0;
+    }
   // Stato 8: ricarica in corso secondo il protocollo usato dalla versione attuale.
-  if (stateVal == 8) {
+  } else if (stateVal == 8) {
     if (currentState == STATE_ARMED && hasEnergyData) {
       currentState = STATE_CHARGING;
       chargeWasObserved = true;
@@ -287,28 +294,15 @@ void processWallboxLine(String resp) {
         sessionStartKwh = 0.0f;
       }
     }
-
-    if (currentState == STATE_STOPPING) {
+  } else if (currentState == STATE_CHARGING && chargeWasObserved) {
+    if (liveCurrentA < 0.5f) {
+      if (zeroCurrentFrames < ZERO_CURRENT_CONFIRM_FRAMES) zeroCurrentFrames++;
+      if (zeroCurrentFrames >= ZERO_CURRENT_CONFIRM_FRAMES) {
+        currentState = STATE_INTERRUPTED;
+        Serial.println("[SESSIONE] Ricarica interrotta prima del target");
+      }
+    } else {
       zeroCurrentFrames = 0;
-    }
-  } else {
-    if (currentState == STATE_STOPPING) {
-      if (liveCurrentA < 0.5f) {
-        if (zeroCurrentFrames < ZERO_CURRENT_CONFIRM_FRAMES) zeroCurrentFrames++;
-        finishStopIfConfirmed();
-      } else {
-        zeroCurrentFrames = 0;
-      }
-    } else if (currentState == STATE_CHARGING && chargeWasObserved) {
-      if (liveCurrentA < 0.5f) {
-        if (zeroCurrentFrames < ZERO_CURRENT_CONFIRM_FRAMES) zeroCurrentFrames++;
-        if (zeroCurrentFrames >= ZERO_CURRENT_CONFIRM_FRAMES) {
-          currentState = STATE_INTERRUPTED;
-          Serial.println("[SESSIONE] Ricarica interrotta prima del target");
-        }
-      } else {
-        zeroCurrentFrames = 0;
-      }
     }
   }
 
