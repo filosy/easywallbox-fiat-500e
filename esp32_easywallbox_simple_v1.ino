@@ -569,9 +569,9 @@ void loop() {
   }
 
   int currentCLK = digitalRead(ENC_CLK);
-  if (currentCLK != lastCLKState && currentCLK == LOW) {
+  if (currentCLK != lastCLKState) {
     wakeDisplay();
-    if (currentState == STATE_SELECT_SOC) {
+    if (currentCLK == LOW && currentState == STATE_SELECT_SOC) {
       startSoC += (digitalRead(ENC_DT) != currentCLK) ? 1 : -1;
       startSoC = constrain(startSoC, 5, TARGET_SOC - 1);
       screenNeedsUpdate = true;
@@ -581,11 +581,9 @@ void loop() {
 
   bool buttonReading = digitalRead(ENC_SW) == LOW;
   if (buttonReading && !buttonIsDown) {
-    if (now - buttonDownAt >= BUTTON_DEBOUNCE_MS) {
-      buttonIsDown = true;
-      buttonDownAt = now;
-      wakeDisplay();
-    }
+    buttonIsDown = true;
+    buttonDownAt = now;
+    wakeDisplay();
   } else if (!buttonReading && buttonIsDown) {
     buttonIsDown = false;
 
