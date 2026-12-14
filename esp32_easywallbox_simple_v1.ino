@@ -97,7 +97,6 @@ bool bleConnected = false;
 bool bleAuthenticated = false;
 bool screenNeedsUpdate = true;
 bool displayIsOn = true;
-volatile bool encoderWakePending = false;
 String bleRxBuffer;
 unsigned long lastDisplayActivityMillis = 0;
 
@@ -170,10 +169,6 @@ void wakeDisplay() {
     displayIsOn = true;
   }
   screenNeedsUpdate = true;
-}
-
-void IRAM_ATTR encoderWakeISR() {
-  encoderWakePending = true;
 }
 
 void beginSession() {
@@ -541,7 +536,6 @@ void setup() {
   pinMode(ENC_DT, INPUT_PULLUP);
   pinMode(ENC_SW, INPUT_PULLUP);
   lastCLKState = digitalRead(ENC_CLK);
-  attachInterrupt(digitalPinToInterrupt(ENC_CLK), encoderWakeISR, FALLING);
 
   Wire.begin(21, 22);
   if (!display.begin(SSD1306_SWITCHCAPVCC, SCREEN_ADDRESS)) {
@@ -574,18 +568,14 @@ void loop() {
     screenNeedsUpdate = true;
   }
 
-  noInterrupts();
-  bool encoderMoved = encoderWakePending;
-  encoderWakePending = false;
-  interrupts();
-  if (encoderMoved) wakeDisplay();
-
   int currentCLK = digitalRead(ENC_CLK);
-  if (currentCLK != lastCLKState && currentCLK == LOW &&
-      currentState == STATE_SELECT_SOC) {
-    startSoC += (digitalRead(ENC_DT) != currentCLK) ? 1 : -1;
-    startSoC = constrain(startSoC, 5, TARGET_SOC - 1);
-    screenNeedsUpdate = true;
+  if (currentCLK != lastCLKState && currentCLK == LOW) {
+    wakeDisplay();
+    if (currentState == STATE_SELECT_SOC) {
+      startSoC += (digitalRead(ENC_DT) != currentCLK) ? 1 : -1;
+      startSoC = constrain(startSoC, 5, TARGET_SOC - 1);
+      screenNeedsUpdate = true;
+    }
   }
   lastCLKState = currentCLK;
 
