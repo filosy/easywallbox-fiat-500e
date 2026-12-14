@@ -9,6 +9,7 @@
  * - Tempo stimato dalla potenza letta dal campo AD 11
  * - STOP automatico al raggiungimento dell'energia stimata
  * - Fine sessione dopo ACK STOP e conferma corrente a zero
+ * - Spegnimento OLED dopo 180 secondi di inattività
  * - Nessuna gestione DPM/FPM
  *
  * I valori NET_BATTERY_KWH e AC_ENERGY_FACTOR possono essere
@@ -49,6 +50,7 @@ const unsigned long AD_POLL_INTERVAL_MS = 10000UL;
 const unsigned long STOP_CONFIRM_TIMEOUT_MS = 30000UL;
 const unsigned long AD_FRESHNESS_TIMEOUT_MS = 2UL * AD_POLL_INTERVAL_MS;
 const unsigned long BUTTON_DEBOUNCE_MS = 80UL;
+const unsigned long DISPLAY_TIMEOUT_MS = 180000UL;
 const uint8_t ZERO_CURRENT_CONFIRM_FRAMES = 2;
 
 enum SystemState {
@@ -94,7 +96,9 @@ NimBLERemoteCharacteristic* pCharStatus = nullptr;
 bool bleConnected = false;
 bool bleAuthenticated = false;
 bool screenNeedsUpdate = true;
+bool displayIsOn = true;
 String bleRxBuffer;
+unsigned long lastDisplayActivityMillis = 0;
 
 class WallboxClientCallbacks : public NimBLEClientCallbacks {
 public:
@@ -156,6 +160,15 @@ String formatDuration(float hours) {
   unsigned long m = totalMinutes % 60UL;
   if (h == 0) return String(m) + " min";
   return String(h) + "h " + String(m) + "m";
+}
+
+void wakeDisplay() {
+  lastDisplayActivityMillis = millis();
+  if (!displayIsOn) {
+    display.ssd1306_command(SSD1306_DISPLAYON);
+    displayIsOn = true;
+  }
+  screenNeedsUpdate = true;
 }
 
 void beginSession() {
@@ -493,6 +506,11 @@ void drawInterruptedScreen() {
 }
 
 void updateDisplay() {
+  if (!displayIsOn) {
+    screenNeedsUpdate = false;
+    return;
+  }
+
   display.clearDisplay();
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
@@ -532,10 +550,16 @@ void setup() {
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_KEYBOARD_ONLY);
 
   updateDisplay();
+  lastDisplayActivityMillis = millis();
 }
 
 void loop() {
   unsigned long now = millis();
+
+  if (displayIsOn && now - lastDisplayActivityMillis >= DISPLAY_TIMEOUT_MS) {
+    display.ssd1306_command(SSD1306_DISPLAYOFF);
+    displayIsOn = false;
+  }
 
   if (pendingStop && now - stopRequestedAt > STOP_CONFIRM_TIMEOUT_MS) {
     pendingStop = false;
@@ -546,6 +570,7 @@ void loop() {
 
   int currentCLK = digitalRead(ENC_CLK);
   if (currentCLK != lastCLKState && currentCLK == LOW) {
+    wakeDisplay();
     if (currentState == STATE_SELECT_SOC) {
       startSoC += (digitalRead(ENC_DT) != currentCLK) ? 1 : -1;
       startSoC = constrain(startSoC, 5, TARGET_SOC - 1);
@@ -559,6 +584,7 @@ void loop() {
     if (now - buttonDownAt >= BUTTON_DEBOUNCE_MS) {
       buttonIsDown = true;
       buttonDownAt = now;
+      wakeDisplay();
     }
   } else if (!buttonReading && buttonIsDown) {
     buttonIsDown = false;
