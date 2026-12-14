@@ -43,7 +43,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
 
 const float NET_BATTERY_KWH = 37.3f;
 const int TARGET_SOC = 80;
-const float AC_ENERGY_FACTOR = 1.12f;
+const float AC_ENERGY_FACTOR = 0.98f;
 
 const unsigned long AUTH_DELAY_MS = 8000UL;
 const unsigned long AD_POLL_INTERVAL_MS = 10000UL;
