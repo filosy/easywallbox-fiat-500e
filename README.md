@@ -37,10 +37,18 @@ Set `WIFI_SSID` and `WIFI_PASS` near the top of the sketch. The ESP32 should joi
 ## Wallbox commands
 
 - Login: `$BLE,AUTH,{pin}`
+- Start charge: `$CMD,CHARGE,START,{delay}`
 - Native stop: `$CMD,CHARGE,STOP,0`
 - Read app data: `$DATA,READ,AD`
 - DPM off: `$EEP,WRITE,IDX,178,0`
 - DPM on: `$EEP,WRITE,IDX,178,1`
+
+In `esp32_easywallbox_simple_v1.ino`, after selecting the starting SoC, the encoder
+selects a start delay from `00:00` to `04:00` in 5-minute steps. The firmware sends
+the delay as seconds in the START command (for example, `00:05` sends
+`$CMD,CHARGE,START,300`). The unit used by the wallbox's `delay` parameter has not
+been verified on hardware; confirm the behavior with a supervised test before
+relying on delayed charging.
 
 ## Upload and test
 
