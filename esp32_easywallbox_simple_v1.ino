@@ -2,7 +2,7 @@
  * CONTROLLER FIAT 500e + EASYWALLBOX — VERSIONE SEMPLIFICATA
  * File: esp32_easywallbox_simple_v1.ino
  *
- * - SoC iniziale impostato con encoder; pressione breve = conferma
+ * - SoC iniziale e ritardo di avvio impostati con encoder
  * - Stima energia per arrivare al target dell'80%
  * - Conteggio avviato solo quando inizia la ricarica
  * - Energia letta dal campo AD 22 (0,1 kWh)
@@ -21,6 +21,8 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <NimBLEDevice.h>
+
+#define FIRMWARE_VERSION "1.1.0-rc.1"
 
 #define EWB_MAC_ADDR "60:a4:23:7c:af:b1"
 #define EWB_BLE_PIN "9093"
@@ -52,9 +54,12 @@ const unsigned long AD_FRESHNESS_TIMEOUT_MS = 2UL * AD_POLL_INTERVAL_MS;
 const unsigned long BUTTON_DEBOUNCE_MS = 80UL;
 const unsigned long DISPLAY_TIMEOUT_MS = 180000UL;
 const uint8_t ZERO_CURRENT_CONFIRM_FRAMES = 2;
+const uint16_t CHARGE_DELAY_STEP_MINUTES = 5;
+const uint16_t CHARGE_DELAY_MAX_MINUTES = 240;
 
 enum SystemState {
   STATE_SELECT_SOC,
+  STATE_SELECT_DELAY,
   STATE_ARMED,
   STATE_CHARGING,
   STATE_STOPPING,
@@ -64,6 +69,7 @@ enum SystemState {
 
 SystemState currentState = STATE_SELECT_SOC;
 int startSoC = 45;
+uint16_t chargeDelayMinutes = 0;
 int lastCLKState = HIGH;
 
 bool buttonIsDown = false;
@@ -172,9 +178,17 @@ void wakeDisplay() {
 }
 
 void beginSession() {
-  if (currentState != STATE_SELECT_SOC) return;
+  if (currentState != STATE_SELECT_DELAY) return;
   if (!bleConnected || !bleAuthenticated || !telemetryIsFresh() || !hasEnergyData) {
     Serial.println("[SESSIONE] Conferma rifiutata: BLE o dati AD non disponibili");
+    screenNeedsUpdate = true;
+    return;
+  }
+
+  unsigned long delaySeconds = (unsigned long)chargeDelayMinutes * 60UL;
+  String startCommand = String("$CMD,CHARGE,START,") + String(delaySeconds);
+  if (!sendBLECommand(startCommand)) {
+    Serial.println("[SESSIONE] Avvio non inviato: controlla la connessione BLE");
     screenNeedsUpdate = true;
     return;
   }
@@ -190,13 +204,14 @@ void beginSession() {
   zeroCurrentFrames = 0;
   currentState = STATE_ARMED;
 
-  Serial.printf("[SESSIONE] Armata: SoC %d%%, target %.1f kWh\n",
-                startSoC, targetEnergyKwh);
+  Serial.printf("[SESSIONE] Armata: SoC %d%%, target %.1f kWh, ritardo %u min (%lu s)\n",
+                startSoC, targetEnergyKwh, chargeDelayMinutes, delaySeconds);
   screenNeedsUpdate = true;
 }
 
 void resetForNextSession() {
   currentState = STATE_SELECT_SOC;
+  chargeDelayMinutes = 0;
   targetEnergyKwh = 0.0f;
   sessionStartKwh = -1.0f;
   deliveredKwh = 0.0f;
@@ -444,17 +459,43 @@ void drawSelectScreen() {
   }
 }
 
+void drawDelayScreen() {
+  drawHeader();
+  display.setCursor(0, 14);
+  display.print("Ritardo ricarica?");
+  display.setCursor(0, 26);
+  display.print("Ruota per scegliere");
+  display.setTextSize(2);
+  display.setCursor(0, 36);
+  display.printf("%02u:%02u",
+                 (unsigned int)(chargeDelayMinutes / 60),
+                 (unsigned int)(chargeDelayMinutes % 60));
+  display.setTextSize(1);
+  display.setCursor(74, 42);
+  display.print("ENTER=OK");
+  if (!bleAuthenticated) {
+    display.setCursor(0, 56);
+    display.print("In attesa wallbox BLE");
+  }
+}
+
 void drawArmedScreen() {
   drawHeader();
   display.setCursor(0, 14);
-  display.print("Sessione armata");
+  display.print("Ricarica armata");
   display.setCursor(0, 27);
   display.printf("Energia: %.1f kWh", targetEnergyKwh);
   float hours = estimateRemainingHours(targetEnergyKwh);
   display.setCursor(0, 40);
   display.printf("Stima: %s", formatDuration(hours).c_str());
   display.setCursor(0, 54);
-  display.print("In attesa dell'auto");
+  if (chargeDelayMinutes > 0) {
+    display.printf("Ritardo: %02u:%02u",
+                   (unsigned int)(chargeDelayMinutes / 60),
+                   (unsigned int)(chargeDelayMinutes % 60));
+  } else {
+    display.print("In attesa dell'auto");
+  }
 }
 
 void drawChargingScreen() {
@@ -518,6 +559,7 @@ void updateDisplay() {
 
   switch (currentState) {
     case STATE_SELECT_SOC: drawSelectScreen(); break;
+    case STATE_SELECT_DELAY: drawDelayScreen(); break;
     case STATE_ARMED: drawArmedScreen(); break;
     case STATE_CHARGING: drawChargingScreen(); break;
     case STATE_STOPPING: drawStoppingScreen(); break;
@@ -531,6 +573,7 @@ void updateDisplay() {
 void setup() {
   Serial.begin(115200);
   delay(500);
+  Serial.printf("Firmware EasyWallbox semplice v%s\n", FIRMWARE_VERSION);
 
   pinMode(ENC_CLK, INPUT_PULLUP);
   pinMode(ENC_DT, INPUT_PULLUP);
@@ -575,6 +618,14 @@ void loop() {
       startSoC += (digitalRead(ENC_DT) != currentCLK) ? 1 : -1;
       startSoC = constrain(startSoC, 5, TARGET_SOC - 1);
       screenNeedsUpdate = true;
+    } else if (currentState == STATE_SELECT_DELAY) {
+      int nextDelay = (int)chargeDelayMinutes +
+                      ((digitalRead(ENC_DT) != currentCLK)
+                           ? CHARGE_DELAY_STEP_MINUTES
+                           : -(int)CHARGE_DELAY_STEP_MINUTES);
+      chargeDelayMinutes = (uint16_t)constrain(
+          nextDelay, 0, (int)CHARGE_DELAY_MAX_MINUTES);
+      screenNeedsUpdate = true;
     }
   }
   lastCLKState = currentCLK;
@@ -589,6 +640,10 @@ void loop() {
 
     if (now - buttonDownAt >= BUTTON_DEBOUNCE_MS) {
       if (currentState == STATE_SELECT_SOC) {
+        currentState = STATE_SELECT_DELAY;
+        chargeDelayMinutes = 0;
+        screenNeedsUpdate = true;
+      } else if (currentState == STATE_SELECT_DELAY) {
         beginSession();
       } else if (currentState == STATE_ARMED) {
         resetForNextSession();
