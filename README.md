@@ -50,6 +50,15 @@ the delay as seconds in the START command (for example, `00:05` sends
 been verified on hardware; confirm the behavior with a supervised test before
 relying on delayed charging.
 
+## Versioni del firmware semplificato
+
+- `v1.0.0`: versione stabile precedente, commit `cbadc84`.
+- `v1.1.0-rc.1`: versione di prova con selezione del ritardo; il parametro in
+  secondi e il comportamento di avvio devono ancora essere verificati sulla
+  wallbox.
+
+Il numero della versione attiva viene stampato nel monitor seriale all'avvio.
+
 ## Upload and test
 
 1. Configure Wi-Fi, wallbox BLE address and application PIN.

@@ -22,6 +22,8 @@
 #include <Adafruit_SSD1306.h>
 #include <NimBLEDevice.h>
 
+#define FIRMWARE_VERSION "1.1.0-rc.1"
+
 #define EWB_MAC_ADDR "60:a4:23:7c:af:b1"
 #define EWB_BLE_PIN "9093"
 #define EWB_PAIRING_CODE 1234UL
@@ -571,6 +573,7 @@ void updateDisplay() {
 void setup() {
   Serial.begin(115200);
   delay(500);
+  Serial.printf("Firmware EasyWallbox semplice v%s\n", FIRMWARE_VERSION);
 
   pinMode(ENC_CLK, INPUT_PULLUP);
   pinMode(ENC_DT, INPUT_PULLUP);
